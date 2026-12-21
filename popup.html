@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <title>Gmail Assistant</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="top-bar">
+    <button id="open-mail-btn" class="title-btn" type="button" title="Abrir Gmail">
+      Meu Gmail
+    </button>
+    <div class="top-actions">
+      <select id="account-select" class="account-select" aria-label="Conta">
+        <option value="personal">Personal</option>
+        <option value="work">Work</option>
+      </select>
+      <button id="switch-account-btn" class="pin-btn" type="button" title="Trocar conta Google">
+        Switch
+      </button>
+      <button id="pin-btn" class="pin-btn" type="button" title="Fixar no Side Panel">
+        📌 Pin
+      </button>
+    </div>
+  </header>
+
+  <main id="auth-view" class="view">
+    <p class="setup-text">
+      Veja seus e-mails recentes e envie mensagens de qualquer aba.
+      Conceda acesso ao Gmail para concluir esta configuração.
+    </p>
+    <button id="grant-btn" class="primary-btn">Conceder acesso ao Gmail</button>
+  </main>
+
+  <main id="app-view" class="view hidden">
+    <section class="upcoming-section">
+      <div class="section-header">
+        <strong>Caixa de entrada</strong>
+        <button id="refresh-btn" class="link-btn" type="button">Atualizar</button>
+      </div>
+      <div class="search-row">
+        <input type="text" id="search-input" placeholder="Buscar (ex: is:unread, fatura)..." />
+      </div>
+      <ul id="items-list" class="items-list">
+        <li>Carregando...</li>
+      </ul>
+      <div id="mail-preview" class="mail-preview hidden"></div>
+    </section>
+
+    <div class="tabs">
+      <button id="tab-compose" class="tab active" type="button">+ Enviar e-mail</button>
+      <button id="tab-draft" class="tab" type="button">Rascunho</button>
+    </div>
+
+    <form id="mail-form">
+      <input type="email" id="mail-to" placeholder="Para (ex: fulano@empresa.com)" required />
+      <input type="text" id="mail-subject" placeholder="Assunto" required />
+
+      <div id="sidepanel-fields" class="sidepanel-fields hidden">
+        <label>Cc (opcional)
+          <input type="text" id="mail-cc" placeholder="copia1@exemplo.com, copia2@exemplo.com" />
+        </label>
+      </div>
+
+      <label>Mensagem
+        <textarea id="mail-body" rows="4" placeholder="Escreva seu e-mail..." required></textarea>
+      </label>
+
+      <button type="submit" id="submit-mail-btn" class="primary-btn">Enviar e-mail</button>
+    </form>
+  </main>
+
+  <div id="status-msg" class="status-msg"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

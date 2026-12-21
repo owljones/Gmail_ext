@@ -1,0 +1,362 @@
+const authView = document.getElementById("auth-view");
+const appView = document.getElementById("app-view");
+const statusMsg = document.getElementById("status-msg");
+const itemsList = document.getElementById("items-list");
+const mailPreview = document.getElementById("mail-preview");
+const searchInput = document.getElementById("search-input");
+
+const accountSelect = document.getElementById("account-select");
+const switchAccountBtn = document.getElementById("switch-account-btn");
+const openMailBtn = document.getElementById("open-mail-btn");
+
+const tabCompose = document.getElementById("tab-compose");
+const tabDraft = document.getElementById("tab-draft");
+const mailForm = document.getElementById("mail-form");
+const submitMailBtn = document.getElementById("submit-mail-btn");
+
+const pinBtn = document.getElementById("pin-btn");
+const sidepanelFields = document.getElementById("sidepanel-fields");
+
+const SCOPES = [
+  "https://www.googleapis.com/auth/gmail.readonly",
+  "https://www.googleapis.com/auth/gmail.send",
+  "https://www.googleapis.com/auth/gmail.compose"
+];
+
+let activeAccount = "personal";
+let composeMode = "send"; // "send" | "draft"
+
+const popupViews = chrome.extension?.getViews?.({ type: "popup" }) || [];
+const isSidePanel = !popupViews.includes(window);
+
+if (isSidePanel) {
+  document.body.classList.add("is-sidepanel");
+  pinBtn.classList.add("hidden");
+  sidepanelFields.classList.remove("hidden");
+}
+
+let currentWindowId = null;
+chrome.windows.getCurrent((win) => {
+  currentWindowId = win.id;
+});
+
+pinBtn.addEventListener("click", async () => {
+  if (currentWindowId !== null) {
+    await chrome.sidePanel.open({ windowId: currentWindowId });
+    window.close();
+  }
+});
+
+function setStatus(message, isError = false) {
+  statusMsg.textContent = message;
+  statusMsg.classList.toggle("error", isError);
+}
+
+function getClientId() {
+  return chrome.runtime.getManifest().oauth2?.client_id;
+}
+
+async function getAccountsStore() {
+  const data = await chrome.storage.local.get(["activeAccount", "accounts"]);
+  return {
+    activeAccount: data.activeAccount || "personal",
+    accounts: data.accounts || {}
+  };
+}
+
+async function saveAccountSession(accountKey, session) {
+  const { accounts } = await getAccountsStore();
+  accounts[accountKey] = session;
+  await chrome.storage.local.set({ activeAccount: accountKey, accounts });
+}
+
+async function clearAccountSession(accountKey) {
+  const { accounts } = await getAccountsStore();
+  delete accounts[accountKey];
+  await chrome.storage.local.set({ accounts });
+}
+
+function parseTokenFromRedirect(redirectUrl) {
+  const hashIndex = redirectUrl.indexOf("#");
+  if (hashIndex === -1) return null;
+  const params = new URLSearchParams(redirectUrl.slice(hashIndex + 1));
+  const accessToken = params.get("access_token");
+  const expiresIn = Number(params.get("expires_in") || "3600");
+  if (!accessToken) return null;
+  return { accessToken, expiresAt: Date.now() + expiresIn * 1000 };
+}
+
+async function authorizeAccountInteractive(accountKey) {
+  const clientId = getClientId();
+  if (!clientId) throw new Error("Missing oauth2.client_id in manifest.json.");
+
+  const redirectUri = chrome.identity.getRedirectURL();
+  const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+  authUrl.searchParams.set("client_id", clientId);
+  authUrl.searchParams.set("response_type", "token");
+  authUrl.searchParams.set("redirect_uri", redirectUri);
+  authUrl.searchParams.set("scope", SCOPES.join(" "));
+  authUrl.searchParams.set("prompt", "select_account");
+  authUrl.searchParams.set("include_granted_scopes", "true");
+
+  const redirectUrl = await chrome.identity.launchWebAuthFlow({
+    url: authUrl.toString(),
+    interactive: true
+  });
+
+  if (!redirectUrl) throw new Error("Autorização cancelada.");
+  const parsed = parseTokenFromRedirect(redirectUrl);
+  if (!parsed?.accessToken) throw new Error("Não foi possível ler o token.");
+
+  let email = "";
+  try {
+    const res = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
+      headers: { Authorization: `Bearer ${parsed.accessToken}` }
+    });
+    if (res.ok) {
+      const info = await res.json();
+      email = info.email || "";
+    }
+  } catch (_) {}
+
+  const session = { accessToken: parsed.accessToken, expiresAt: parsed.expiresAt, email };
+  await saveAccountSession(accountKey, session);
+  return session;
+}
+
+async function getToken(interactive = false, accountKey = activeAccount) {
+  const { accounts } = await getAccountsStore();
+  const session = accounts[accountKey];
+  if (session?.accessToken && session.expiresAt && Date.now() < session.expiresAt - 60000) {
+    return session.accessToken;
+  }
+  if (!interactive) return null;
+  const fresh = await authorizeAccountInteractive(accountKey);
+  return fresh.accessToken;
+}
+
+async function gmailFetch(url, options = {}, accountKey = activeAccount) {
+  let token = await getToken(false, accountKey);
+  if (!token) throw new Error("Conceda acesso para esta conta primeiro.");
+
+  const send = (authToken) =>
+    fetch(url, {
+      ...options,
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        "Content-Type": "application/json",
+        ...(options.headers || {})
+      }
+    });
+
+  let response = await send(token);
+  if (response.status === 401) {
+    await clearAccountSession(accountKey);
+    token = await getToken(true, accountKey);
+    response = await send(token);
+  }
+
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.error?.message || `Falha na requisição (${response.status})`);
+  }
+  return response.json();
+}
+
+function getHeader(headers = [], name) {
+  return headers.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value || "";
+}
+
+function toBase64Url(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = "";
+  bytes.forEach((b) => (bin += String.fromCharCode(b)));
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function buildRawMime({ to, cc, subject, body }) {
+  const lines = [
+    `To: ${to}`,
+    ...(cc ? [`Cc: ${cc}`] : []),
+    `Subject: =?UTF-8?B?${toBase64Url(subject)}?=`,
+    "MIME-Version: 1.0",
+    'Content-Type: text/plain; charset="UTF-8"',
+    "",
+    body
+  ];
+  return toBase64Url(lines.join("\r\n"));
+}
+
+async function updateHeaderLabel() {
+  const { accounts } = await getAccountsStore();
+  const session = accounts[activeAccount];
+  const label = activeAccount === "work" ? "Work Gmail" : "Personal Gmail";
+  openMailBtn.textContent = session?.email ? `${label} (${session.email})` : label;
+}
+
+async function loadMessages() {
+  itemsList.innerHTML = "<li>Carregando...</li>";
+  mailPreview.classList.add("hidden");
+
+  try {
+    const q = encodeURIComponent(searchInput.value.trim() || "in:inbox");
+    const listUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=6&q=${q}`;
+    const listData = await gmailFetch(listUrl);
+    const messages = listData.messages || [];
+
+    itemsList.innerHTML = "";
+    if (!messages.length) {
+      itemsList.innerHTML = "<li>Nenhum e-mail encontrado.</li>";
+      return;
+    }
+
+    const details = await Promise.all(
+      messages.map((m) =>
+        gmailFetch(
+          `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Date`
+        )
+      )
+    );
+
+    details.forEach((msg) => {
+      const headers = msg.payload?.headers || [];
+      const subject = getHeader(headers, "Subject") || "(Sem assunto)";
+      const from = getHeader(headers, "From");
+      const unread = (msg.labelIds || []).includes("UNREAD");
+
+      const li = document.createElement("li");
+      li.className = "mail-item";
+      li.innerHTML = `
+        <strong>${unread ? "🔵 " : "✉️ "}${escapeHtml(subject)}</strong>
+        <span class="mail-meta">${escapeHtml(from)}</span>
+      `;
+      li.addEventListener("click", () => {
+        mailPreview.textContent = `${subject}\nDe: ${from}\n\n${msg.snippet || ""}`;
+        mailPreview.classList.remove("hidden");
+      });
+      itemsList.appendChild(li);
+    });
+  } catch (err) {
+    itemsList.innerHTML = "<li>Erro ao carregar e-mails.</li>";
+    setStatus(err.message, true);
+  }
+}
+
+function escapeHtml(text) {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function showAuth() {
+  appView.classList.add("hidden");
+  authView.classList.remove("hidden");
+}
+
+function showApp() {
+  authView.classList.add("hidden");
+  appView.classList.remove("hidden");
+  loadMessages();
+}
+
+async function syncAccountView() {
+  accountSelect.value = activeAccount;
+  await updateHeaderLabel();
+  setStatus("");
+  const token = await getToken(false, activeAccount);
+  token ? showApp() : showAuth();
+}
+
+document.addEventListener("DOMContentLoaded", async () => {
+  const store = await getAccountsStore();
+  activeAccount = store.activeAccount;
+  await syncAccountView();
+});
+
+accountSelect.addEventListener("change", async () => {
+  activeAccount = accountSelect.value;
+  await chrome.storage.local.set({ activeAccount });
+  await syncAccountView();
+});
+
+switchAccountBtn.addEventListener("click", async () => {
+  setStatus(`Abrindo seletor de conta para ${activeAccount}...`);
+  try {
+    await authorizeAccountInteractive(activeAccount);
+    await syncAccountView();
+    setStatus(`Conta ${activeAccount} conectada.`);
+  } catch (err) {
+    setStatus(err.message || "Troca cancelada.", true);
+  }
+});
+
+document.getElementById("grant-btn").addEventListener("click", async () => {
+  setStatus("Aguardando autorização...");
+  try {
+    const token = await getToken(true, activeAccount);
+    token ? showApp() : setStatus("Autorização cancelada.", true);
+  } catch (err) {
+    setStatus(err.message || "Falha na autorização.", true);
+  }
+});
+
+document.getElementById("refresh-btn").addEventListener("click", loadMessages);
+searchInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    loadMessages();
+  }
+});
+
+tabCompose.addEventListener("click", () => {
+  composeMode = "send";
+  tabCompose.classList.add("active");
+  tabDraft.classList.remove("active");
+  submitMailBtn.textContent = "Enviar e-mail";
+  setStatus("");
+});
+
+tabDraft.addEventListener("click", () => {
+  composeMode = "draft";
+  tabDraft.classList.add("active");
+  tabCompose.classList.remove("active");
+  submitMailBtn.textContent = "Salvar rascunho";
+  setStatus("");
+});
+
+mailForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const to = document.getElementById("mail-to").value.trim();
+  const subject = document.getElementById("mail-subject").value.trim();
+  const cc = document.getElementById("mail-cc")?.value.trim() || "";
+  const body = document.getElementById("mail-body").value.trim();
+
+  const raw = buildRawMime({ to, cc, subject, body });
+  setStatus(composeMode === "draft" ? "Salvando rascunho..." : "Enviando e-mail...");
+
+  try {
+    if (composeMode === "draft") {
+      await gmailFetch("https://gmail.googleapis.com/gmail/v1/users/me/drafts", {
+        method: "POST",
+        body: JSON.stringify({ message: { raw } })
+      });
+      setStatus("Rascunho salvo no Gmail!");
+    } else {
+      await gmailFetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+        method: "POST",
+        body: JSON.stringify({ raw })
+      });
+      setStatus("E-mail enviado!");
+    }
+    mailForm.reset();
+    loadMessages();
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+});
+
+openMailBtn.addEventListener("click", () => {
+  chrome.tabs.create({ url: "https://mail.google.com/" });
+});
