@@ -6,6 +6,7 @@ const mailPreview = document.getElementById("mail-preview");
 const searchInput = document.getElementById("search-input");
 
 const accountSelect = document.getElementById("account-select");
+const setUrlBtn = document.getElementById("set-url-btn");
 const switchAccountBtn = document.getElementById("switch-account-btn");
 const openMailBtn = document.getElementById("open-mail-btn");
 
@@ -22,6 +23,11 @@ const SCOPES = [
   "https://www.googleapis.com/auth/gmail.send",
   "https://www.googleapis.com/auth/gmail.compose"
 ];
+
+const DEFAULT_MAIL_URLS = {
+  personal: "https://mail.google.com/mail/u/0/#inbox",
+  work: "https://mail.google.com/mail/u/1/#inbox"
+};
 
 let activeAccount = "personal";
 let composeMode = "send"; // "send" | "draft"
@@ -66,14 +72,55 @@ async function getAccountsStore() {
 
 async function saveAccountSession(accountKey, session) {
   const { accounts } = await getAccountsStore();
-  accounts[accountKey] = session;
+  accounts[accountKey] = {
+    ...(accounts[accountKey] || {}),
+    ...session
+  };
   await chrome.storage.local.set({ activeAccount: accountKey, accounts });
 }
 
 async function clearAccountSession(accountKey) {
   const { accounts } = await getAccountsStore();
-  delete accounts[accountKey];
+  const existing = accounts[accountKey] || {};
+  // Preserve saved mailUrl / mailIndex when clearing expired OAuth tokens.
+  const preserved = {};
+  if (existing.mailUrl) preserved.mailUrl = existing.mailUrl;
+  if (typeof existing.mailIndex === "number") preserved.mailIndex = existing.mailIndex;
+  if (Object.keys(preserved).length) {
+    accounts[accountKey] = preserved;
+  } else {
+    delete accounts[accountKey];
+  }
   await chrome.storage.local.set({ accounts });
+}
+
+function normalizeGmailUrl(rawUrl, accountKey) {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed) return "";
+
+  if (/^\d+$/.test(trimmed)) {
+    return `https://mail.google.com/mail/u/${trimmed}/#inbox`;
+  }
+
+  const parsed = new URL(trimmed);
+  if (parsed.hostname !== "mail.google.com") {
+    throw new Error("Use uma URL do mail.google.com ou o índice (0, 1, 2...).");
+  }
+  return parsed.toString();
+}
+
+function getGmailUrlForAccount(accountKey, session) {
+  if (session?.mailUrl) return session.mailUrl;
+  if (typeof session?.mailIndex === "number") {
+    return `https://mail.google.com/mail/u/${session.mailIndex}/#inbox`;
+  }
+  if (DEFAULT_MAIL_URLS[accountKey]) {
+    return DEFAULT_MAIL_URLS[accountKey];
+  }
+  if (session?.email) {
+    return `https://mail.google.com/mail/u/?authuser=${encodeURIComponent(session.email)}`;
+  }
+  return "https://mail.google.com/mail/u/0/#inbox";
 }
 
 function parseTokenFromRedirect(redirectUrl) {
@@ -191,7 +238,9 @@ async function updateHeaderLabel() {
   const { accounts } = await getAccountsStore();
   const session = accounts[activeAccount];
   const label = activeAccount === "work" ? "Work Gmail" : "Personal Gmail";
+  const url = getGmailUrlForAccount(activeAccount, session);
   openMailBtn.textContent = session?.email ? `${label} (${session.email})` : label;
+  openMailBtn.title = `Abrir ${url}`;
 }
 
 async function loadMessages() {
@@ -281,6 +330,25 @@ accountSelect.addEventListener("change", async () => {
   await syncAccountView();
 });
 
+setUrlBtn.addEventListener("click", async () => {
+  const { accounts } = await getAccountsStore();
+  const currentUrl = getGmailUrlForAccount(activeAccount, accounts[activeAccount]);
+  const input = window.prompt(
+    `URL ou índice do Gmail para "${activeAccount}" (ex: https://mail.google.com/mail/u/1/#inbox ou 1):`,
+    currentUrl
+  );
+  if (input === null) return;
+
+  try {
+    const normalized = normalizeGmailUrl(input, activeAccount);
+    await saveAccountSession(activeAccount, { mailUrl: normalized || undefined });
+    await updateHeaderLabel();
+    setStatus(normalized ? `URL salva para ${activeAccount}.` : `URL padrão restaurada para ${activeAccount}.`);
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+});
+
 switchAccountBtn.addEventListener("click", async () => {
   setStatus(`Abrindo seletor de conta para ${activeAccount}...`);
   try {
@@ -357,6 +425,9 @@ mailForm.addEventListener("submit", async (e) => {
   }
 });
 
-openMailBtn.addEventListener("click", () => {
-  chrome.tabs.create({ url: "https://mail.google.com/" });
+openMailBtn.addEventListener("click", async () => {
+  const { accounts } = await getAccountsStore();
+  const session = accounts[activeAccount];
+  const url = getGmailUrlForAccount(activeAccount, session);
+  chrome.tabs.create({ url });
 });
