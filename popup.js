@@ -4,6 +4,8 @@ const statusMsg = document.getElementById("status-msg");
 const itemsList = document.getElementById("items-list");
 const mailPreview = document.getElementById("mail-preview");
 const searchInput = document.getElementById("search-input");
+const selectAllCheckbox = document.getElementById("select-all-checkbox");
+const trashSelectedBtn = document.getElementById("trash-selected-btn");
 
 const accountSelect = document.getElementById("account-select");
 const setUrlBtn = document.getElementById("set-url-btn");
@@ -21,7 +23,8 @@ const sidepanelFields = document.getElementById("sidepanel-fields");
 const SCOPES = [
   "https://www.googleapis.com/auth/gmail.readonly",
   "https://www.googleapis.com/auth/gmail.send",
-  "https://www.googleapis.com/auth/gmail.compose"
+  "https://www.googleapis.com/auth/gmail.compose",
+  "https://www.googleapis.com/auth/gmail.modify"
 ];
 
 const DEFAULT_MAIL_URLS = {
@@ -31,6 +34,7 @@ const DEFAULT_MAIL_URLS = {
 
 let activeAccount = "personal";
 let composeMode = "send"; // "send" | "draft"
+const selectedMessageIds = new Set();
 
 const popupViews = chrome.extension?.getViews?.({ type: "popup" }) || [];
 const isSidePanel = !popupViews.includes(window);
@@ -62,6 +66,15 @@ function getClientId() {
   return chrome.runtime.getManifest().oauth2?.client_id;
 }
 
+function updateSelectionControls() {
+  const checkboxes = Array.from(itemsList.querySelectorAll('input[type="checkbox"][data-id]'));
+  const count = selectedMessageIds.size;
+  trashSelectedBtn.textContent = `Lixeira (${count})`;
+  trashSelectedBtn.disabled = count === 0;
+  selectAllCheckbox.checked = checkboxes.length > 0 && checkboxes.every((cb) => cb.checked);
+  selectAllCheckbox.indeterminate = count > 0 && count < checkboxes.length;
+}
+
 async function getAccountsStore() {
   const data = await chrome.storage.local.get(["activeAccount", "accounts"]);
   return {
@@ -82,7 +95,6 @@ async function saveAccountSession(accountKey, session) {
 async function clearAccountSession(accountKey) {
   const { accounts } = await getAccountsStore();
   const existing = accounts[accountKey] || {};
-  // Preserve saved mailUrl / mailIndex when clearing expired OAuth tokens.
   const preserved = {};
   if (existing.mailUrl) preserved.mailUrl = existing.mailUrl;
   if (typeof existing.mailIndex === "number") preserved.mailIndex = existing.mailIndex;
@@ -94,7 +106,7 @@ async function clearAccountSession(accountKey) {
   await chrome.storage.local.set({ accounts });
 }
 
-function normalizeGmailUrl(rawUrl, accountKey) {
+function normalizeGmailUrl(rawUrl) {
   const trimmed = (rawUrl || "").trim();
   if (!trimmed) return "";
 
@@ -143,8 +155,8 @@ async function authorizeAccountInteractive(accountKey) {
   authUrl.searchParams.set("response_type", "token");
   authUrl.searchParams.set("redirect_uri", redirectUri);
   authUrl.searchParams.set("scope", SCOPES.join(" "));
-  authUrl.searchParams.set("prompt", "select_account");
-  authUrl.searchParams.set("include_granted_scopes", "true");
+  authUrl.searchParams.set("prompt", "consent select_account");
+  authUrl.searchParams.set("include_granted_scopes", "false");
 
   const redirectUrl = await chrome.identity.launchWebAuthFlow({
     url: authUrl.toString(),
@@ -244,6 +256,8 @@ async function updateHeaderLabel() {
 }
 
 async function loadMessages() {
+  selectedMessageIds.clear();
+  updateSelectionControls();
   itemsList.innerHTML = "<li>Carregando...</li>";
   mailPreview.classList.add("hidden");
 
@@ -275,19 +289,72 @@ async function loadMessages() {
 
       const li = document.createElement("li");
       li.className = "mail-item";
-      li.innerHTML = `
+
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.dataset.id = msg.id;
+      checkbox.setAttribute("aria-label", `Selecionar ${subject}`);
+      checkbox.addEventListener("click", (e) => e.stopPropagation());
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) {
+          selectedMessageIds.add(msg.id);
+        } else {
+          selectedMessageIds.delete(msg.id);
+        }
+        updateSelectionControls();
+      });
+
+      const content = document.createElement("div");
+      content.className = "mail-content";
+      content.innerHTML = `
         <strong>${unread ? "🔵 " : "✉️ "}${escapeHtml(subject)}</strong>
         <span class="mail-meta">${escapeHtml(from)}</span>
       `;
-      li.addEventListener("click", () => {
+      content.addEventListener("click", () => {
         mailPreview.textContent = `${subject}\nDe: ${from}\n\n${msg.snippet || ""}`;
         mailPreview.classList.remove("hidden");
       });
+
+      li.appendChild(checkbox);
+      li.appendChild(content);
       itemsList.appendChild(li);
     });
+
+    updateSelectionControls();
   } catch (err) {
     itemsList.innerHTML = "<li>Erro ao carregar e-mails.</li>";
     setStatus(err.message, true);
+  }
+}
+
+async function trashSelectedMessages() {
+  const ids = Array.from(selectedMessageIds);
+  if (!ids.length) return;
+
+  const confirmed = window.confirm(
+    `Mover ${ids.length} e-mail(s) selecionado(s) para a lixeira?`
+  );
+  if (!confirmed) return;
+
+  trashSelectedBtn.disabled = true;
+  setStatus(`Movendo ${ids.length} e-mail(s) para a lixeira...`);
+
+  try {
+    await Promise.all(
+      ids.map((id) =>
+        gmailFetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${id}/trash`, {
+          method: "POST"
+        })
+      )
+    );
+    setStatus(`${ids.length} e-mail(s) movido(s) para a lixeira.`);
+    await loadMessages();
+  } catch (err) {
+    setStatus(
+      `${err.message} (Se for falta de permissão, clique em Switch para reautorizar.)`,
+      true
+    );
+    updateSelectionControls();
   }
 }
 
@@ -324,6 +391,20 @@ document.addEventListener("DOMContentLoaded", async () => {
   await syncAccountView();
 });
 
+selectAllCheckbox.addEventListener("change", () => {
+  const checkboxes = itemsList.querySelectorAll('input[type="checkbox"][data-id]');
+  selectedMessageIds.clear();
+  checkboxes.forEach((cb) => {
+    cb.checked = selectAllCheckbox.checked;
+    if (selectAllCheckbox.checked && cb.dataset.id) {
+      selectedMessageIds.add(cb.dataset.id);
+    }
+  });
+  updateSelectionControls();
+});
+
+trashSelectedBtn.addEventListener("click", trashSelectedMessages);
+
 accountSelect.addEventListener("change", async () => {
   activeAccount = accountSelect.value;
   await chrome.storage.local.set({ activeAccount });
@@ -340,10 +421,14 @@ setUrlBtn.addEventListener("click", async () => {
   if (input === null) return;
 
   try {
-    const normalized = normalizeGmailUrl(input, activeAccount);
+    const normalized = normalizeGmailUrl(input);
     await saveAccountSession(activeAccount, { mailUrl: normalized || undefined });
     await updateHeaderLabel();
-    setStatus(normalized ? `URL salva para ${activeAccount}.` : `URL padrão restaurada para ${activeAccount}.`);
+    setStatus(
+      normalized
+        ? `URL salva para ${activeAccount}.`
+        : `URL padrão restaurada para ${activeAccount}.`
+    );
   } catch (err) {
     setStatus(err.message, true);
   }
