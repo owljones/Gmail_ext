@@ -1,3 +1,13 @@
+// ============================================================================
+// 1. PASTE YOUR "WEB APPLICATION" OAUTH CREDENTIALS HERE
+// Make sure https://<YOUR_EXTENSION_ID>.chromiumapp.org/ is added to
+// Authorized redirect URIs in Google Cloud Console!
+// ============================================================================
+const OAUTH_CONFIG = {
+  clientId: "clientId.apps.googleusercontent.com",
+  clientSecret: "clientSecret"
+};
+
 const authView = document.getElementById("auth-view");
 const appView = document.getElementById("app-view");
 const statusMsg = document.getElementById("status-msg");
@@ -24,7 +34,8 @@ const SCOPES = [
   "https://www.googleapis.com/auth/gmail.readonly",
   "https://www.googleapis.com/auth/gmail.send",
   "https://www.googleapis.com/auth/gmail.compose",
-  "https://www.googleapis.com/auth/gmail.modify"
+  "https://www.googleapis.com/auth/gmail.modify",
+  "https://www.googleapis.com/auth/userinfo.email"
 ];
 
 const DEFAULT_MAIL_URLS = {
@@ -35,6 +46,7 @@ const DEFAULT_MAIL_URLS = {
 let activeAccount = "personal";
 let composeMode = "send"; // "send" | "draft"
 const selectedMessageIds = new Set();
+const refreshPromises = {}; // Prevents duplicate simultaneous token refreshes
 
 const popupViews = chrome.extension?.getViews?.({ type: "popup" }) || [];
 const isSidePanel = !popupViews.includes(window);
@@ -44,6 +56,9 @@ if (isSidePanel) {
   pinBtn.classList.add("hidden");
   sidepanelFields.classList.remove("hidden");
 }
+
+// Log the exact Redirect URI so you can easily copy-paste it into Google Cloud Console
+console.log("Extension Redirect URI:", chrome.identity.getRedirectURL());
 
 let currentWindowId = null;
 chrome.windows.getCurrent((win) => {
@@ -60,10 +75,6 @@ pinBtn.addEventListener("click", async () => {
 function setStatus(message, isError = false) {
   statusMsg.textContent = message;
   statusMsg.classList.toggle("error", isError);
-}
-
-function getClientId() {
-  return chrome.runtime.getManifest().oauth2?.client_id;
 }
 
 function updateSelectionControls() {
@@ -92,12 +103,15 @@ async function saveAccountSession(accountKey, session) {
   await chrome.storage.local.set({ activeAccount: accountKey, accounts });
 }
 
-async function clearAccountSession(accountKey) {
+async function clearAccountSession(accountKey, clearRefreshToken = false) {
   const { accounts } = await getAccountsStore();
   const existing = accounts[accountKey] || {};
   const preserved = {};
   if (existing.mailUrl) preserved.mailUrl = existing.mailUrl;
   if (typeof existing.mailIndex === "number") preserved.mailIndex = existing.mailIndex;
+  if (existing.email && !clearRefreshToken) preserved.email = existing.email;
+  if (existing.refreshToken && !clearRefreshToken) preserved.refreshToken = existing.refreshToken;
+
   if (Object.keys(preserved).length) {
     accounts[accountKey] = preserved;
   } else {
@@ -135,28 +149,63 @@ function getGmailUrlForAccount(accountKey, session) {
   return "https://mail.google.com/mail/u/0/#inbox";
 }
 
-function parseTokenFromRedirect(redirectUrl) {
-  const hashIndex = redirectUrl.indexOf("#");
-  if (hashIndex === -1) return null;
-  const params = new URLSearchParams(redirectUrl.slice(hashIndex + 1));
-  const accessToken = params.get("access_token");
-  const expiresIn = Number(params.get("expires_in") || "3600");
-  if (!accessToken) return null;
-  return { accessToken, expiresAt: Date.now() + expiresIn * 1000 };
+// ============================================================================
+// PKCE & REFRESH TOKEN HELPERS
+// ============================================================================
+
+function base64UrlEncodeBytes(bytes) {
+  let bin = "";
+  bytes.forEach((b) => (bin += String.fromCharCode(b)));
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function generateCodeVerifier() {
+  const array = new Uint8Array(32);
+  crypto.getRandomValues(array);
+  return base64UrlEncodeBytes(array);
+}
+
+async function generateCodeChallenge(verifier) {
+  const data = new TextEncoder().encode(verifier);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return base64UrlEncodeBytes(new Uint8Array(digest));
+}
+
+async function fetchUserEmail(accessToken) {
+  try {
+    const res = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    });
+    if (res.ok) {
+      const info = await res.json();
+      return info.email || "";
+    }
+  } catch (_) {}
+  return "";
 }
 
 async function authorizeAccountInteractive(accountKey) {
-  const clientId = getClientId();
-  if (!clientId) throw new Error("Missing oauth2.client_id in manifest.json.");
+  const { clientId, clientSecret } = OAUTH_CONFIG;
+  if (!clientId || clientId.startsWith("PASTE_")) {
+    throw new Error(
+      `Configure OAUTH_CONFIG em popup.js. Redirect URI: ${chrome.identity.getRedirectURL()}`
+    );
+  }
 
   const redirectUri = chrome.identity.getRedirectURL();
+  const codeVerifier = generateCodeVerifier();
+  const codeChallenge = await generateCodeChallenge(codeVerifier);
+
   const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
   authUrl.searchParams.set("client_id", clientId);
-  authUrl.searchParams.set("response_type", "token");
+  authUrl.searchParams.set("response_type", "code");
   authUrl.searchParams.set("redirect_uri", redirectUri);
   authUrl.searchParams.set("scope", SCOPES.join(" "));
+  authUrl.searchParams.set("access_type", "offline");
+  // "consent select_account" forces Google to issue a fresh refresh_token and let you pick personal/work
   authUrl.searchParams.set("prompt", "consent select_account");
-  authUrl.searchParams.set("include_granted_scopes", "false");
+  authUrl.searchParams.set("code_challenge", codeChallenge);
+  authUrl.searchParams.set("code_challenge_method", "S256");
 
   const redirectUrl = await chrome.identity.launchWebAuthFlow({
     url: authUrl.toString(),
@@ -164,35 +213,139 @@ async function authorizeAccountInteractive(accountKey) {
   });
 
   if (!redirectUrl) throw new Error("Autorização cancelada.");
-  const parsed = parseTokenFromRedirect(redirectUrl);
-  if (!parsed?.accessToken) throw new Error("Não foi possível ler o token.");
 
-  let email = "";
-  try {
-    const res = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
-      headers: { Authorization: `Bearer ${parsed.accessToken}` }
-    });
-    if (res.ok) {
-      const info = await res.json();
-      email = info.email || "";
-    }
-  } catch (_) {}
+  const parsedUrl = new URL(redirectUrl);
+  const error = parsedUrl.searchParams.get("error");
+  if (error) throw new Error(`Erro OAuth: ${error}`);
 
-  const session = { accessToken: parsed.accessToken, expiresAt: parsed.expiresAt, email };
+  const code = parsedUrl.searchParams.get("code");
+  if (!code) throw new Error("Código de autorização não recebido.");
+
+  const tokenParams = new URLSearchParams({
+    client_id: clientId,
+    code,
+    code_verifier: codeVerifier,
+    grant_type: "authorization_code",
+    redirect_uri: redirectUri
+  });
+  if (clientSecret && !clientSecret.startsWith("PASTE_")) {
+    tokenParams.set("client_secret", clientSecret);
+  }
+
+  const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: tokenParams.toString()
+  });
+
+  const tokenData = await tokenRes.json().catch(() => ({}));
+  if (!tokenRes.ok || !tokenData.access_token) {
+    throw new Error(
+      tokenData.error_description || tokenData.error || "Falha ao trocar código por token."
+    );
+  }
+
+  const expiresIn = Number(tokenData.expires_in || 3600);
+  const email = await fetchUserEmail(tokenData.access_token);
+
+  const { accounts } = await getAccountsStore();
+  const existingRefresh = accounts[accountKey]?.refreshToken;
+
+  const session = {
+    accessToken: tokenData.access_token,
+    refreshToken: tokenData.refresh_token || existingRefresh,
+    expiresAt: Date.now() + expiresIn * 1000,
+    email: email || accounts[accountKey]?.email || ""
+  };
+
   await saveAccountSession(accountKey, session);
   return session;
+}
+
+async function refreshAccessToken(accountKey, refreshToken) {
+  if (refreshPromises[accountKey]) {
+    return refreshPromises[accountKey];
+  }
+
+  refreshPromises[accountKey] = (async () => {
+    try {
+      const { clientId, clientSecret } = OAUTH_CONFIG;
+      const params = new URLSearchParams({
+        client_id: clientId,
+        grant_type: "refresh_token",
+        refresh_token: refreshToken
+      });
+      if (clientSecret && !clientSecret.startsWith("PASTE_")) {
+        params.set("client_secret", clientSecret);
+      }
+
+      const res = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: params.toString()
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.access_token) {
+        // Only wipe the refresh token if Google explicitly revoked/expired it
+        if (data.error === "invalid_grant") {
+          await clearAccountSession(accountKey, true);
+        }
+        throw new Error(data.error_description || data.error || "Falha ao renovar sessão.");
+      }
+
+      const expiresIn = Number(data.expires_in || 3600);
+      const { accounts } = await getAccountsStore();
+      let email = accounts[accountKey]?.email || "";
+      if (!email) {
+        email = await fetchUserEmail(data.access_token);
+      }
+
+      const updatedSession = {
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token || refreshToken,
+        expiresAt: Date.now() + expiresIn * 1000,
+        email
+      };
+
+      await saveAccountSession(accountKey, updatedSession);
+      return updatedSession.accessToken;
+    } finally {
+      delete refreshPromises[accountKey];
+    }
+  })();
+
+  return refreshPromises[accountKey];
 }
 
 async function getToken(interactive = false, accountKey = activeAccount) {
   const { accounts } = await getAccountsStore();
   const session = accounts[accountKey];
+
+  // 1. Valid cached access token
   if (session?.accessToken && session.expiresAt && Date.now() < session.expiresAt - 60000) {
     return session.accessToken;
   }
+
+  // 2. Silent refresh via stored refreshToken (works even after closing Chrome)
+  if (session?.refreshToken) {
+    try {
+      return await refreshAccessToken(accountKey, session.refreshToken);
+    } catch (err) {
+      console.warn(`Silent refresh failed for ${accountKey}:`, err.message);
+      if (!interactive) return null;
+    }
+  }
+
+  // 3. Interactive login only if never authorized (or refresh token was revoked)
   if (!interactive) return null;
   const fresh = await authorizeAccountInteractive(accountKey);
   return fresh.accessToken;
 }
+
+// ============================================================================
+// GMAIL API & UI LOGIC
+// ============================================================================
 
 async function gmailFetch(url, options = {}, accountKey = activeAccount) {
   let token = await getToken(false, accountKey);
@@ -210,8 +363,12 @@ async function gmailFetch(url, options = {}, accountKey = activeAccount) {
 
   let response = await send(token);
   if (response.status === 401) {
-    await clearAccountSession(accountKey);
-    token = await getToken(true, accountKey);
+    // Drop only the expired accessToken, keep refreshToken so getToken refreshes silently
+    await clearAccountSession(accountKey, false);
+    token = await getToken(false, accountKey);
+    if (!token) {
+      token = await getToken(true, accountKey);
+    }
     response = await send(token);
   }
 
@@ -228,9 +385,7 @@ function getHeader(headers = [], name) {
 
 function toBase64Url(str) {
   const bytes = new TextEncoder().encode(str);
-  let bin = "";
-  bytes.forEach((b) => (bin += String.fromCharCode(b)));
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return base64UrlEncodeBytes(bytes);
 }
 
 function buildRawMime({ to, cc, subject, body }) {
@@ -379,9 +534,9 @@ function showApp() {
 
 async function syncAccountView() {
   accountSelect.value = activeAccount;
-  await updateHeaderLabel();
   setStatus("");
   const token = await getToken(false, activeAccount);
+  await updateHeaderLabel();
   token ? showApp() : showAuth();
 }
 
@@ -439,7 +594,7 @@ switchAccountBtn.addEventListener("click", async () => {
   try {
     await authorizeAccountInteractive(activeAccount);
     await syncAccountView();
-    setStatus(`Conta ${activeAccount} conectada.`);
+    setStatus(`Conta ${activeAccount} conectada permanentemente.`);
   } catch (err) {
     setStatus(err.message || "Troca cancelada.", true);
   }
@@ -449,6 +604,7 @@ document.getElementById("grant-btn").addEventListener("click", async () => {
   setStatus("Aguardando autorização...");
   try {
     const token = await getToken(true, activeAccount);
+    await updateHeaderLabel();
     token ? showApp() : setStatus("Autorização cancelada.", true);
   } catch (err) {
     setStatus(err.message || "Falha na autorização.", true);

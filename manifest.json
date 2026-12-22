@@ -1,10 +1,14 @@
 {
   "manifest_version": 3,
-  "name": "My Gmail Assistant",
-  "version": "1.3",
-  "description": "Read and send emails with Gmail API. Supports multiple accounts.",
-  "key": "kkekcogopafcmceofdbdlimpcdpkidkk",
+  "name": "Gmail Assistant",
+  "version": "1.4",
+  "description": "Read and send emails with Gmail API. Supports multiple accounts with persistent login.",
   "permissions": ["identity", "sidePanel", "storage"],
+  "host_permissions": [
+    "https://oauth2.googleapis.com/*",
+    "https://gmail.googleapis.com/*",
+    "https://www.googleapis.com/*"
+  ],
   "side_panel": {
     "default_path": "popup.html"
   },
@@ -16,14 +20,5 @@
   },
   "icons": {
     "128": "icons/icon128.png"
-  },
-  "oauth2": {
-    "client_id": "183295331546-14ou5rse55005si23035v0sn9po648hl.apps.googleusercontent.com",
-    "scopes": [
-    "https://www.googleapis.com/auth/gmail.readonly",
-    "https://www.googleapis.com/auth/gmail.send",
-    "https://www.googleapis.com/auth/gmail.compose",
-    "https://www.googleapis.com/auth/gmail.modify"
-  ]
   }
 }
